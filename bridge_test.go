@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -314,5 +316,54 @@ func TestGitHubReleaseMigrationAndTagParsing(t *testing.T) {
 	}
 	if v, ok := extractBridgeReleaseVersion("bridge-v0.1.4"); !ok || v != "0.1.4" {
 		t.Fatalf("解析 bridge-v0.1.4 失败: ok=%v v=%s", ok, v)
+	}
+}
+
+func TestPickZipAssetAndExtractExe(t *testing.T) {
+	items := []giteaReleaseDTO{
+		{
+			TagName: "v0.1.5",
+			Name:    "TapMind Bridge v0.1.5",
+			Assets: []struct {
+				Name               string `json:"name"`
+				Size               int64  `json:"size"`
+				BrowserDownloadURL string `json:"browser_download_url"`
+			}{
+				{Name: "tapmind-bridge-windows-amd64.exe", Size: 7500000, BrowserDownloadURL: "https://example.com/app.exe"},
+				{Name: "tapmind-bridge-windows-amd64.zip", Size: 2900000, BrowserDownloadURL: "https://example.com/app.zip"},
+			},
+		},
+	}
+	rel := pickLatestBridgeRelease(items, "")
+	if rel == nil || rel.AssetName != "tapmind-bridge-windows-amd64.zip" {
+		t.Fatalf("应优先选择 zip 压缩包资产，实际=%+v", rel)
+	}
+
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "pkg.zip")
+	payload := bytes.Repeat([]byte("MZ-TAPMIND-BRIDGE"), 10000) // ~170KB > 100KB 下限
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	fw, err := zw.Create("tapmind-bridge-windows-amd64.exe")
+	if err != nil {
+		t.Fatalf("创建 zip 条目失败: %v", err)
+	}
+	if _, err := fw.Write(payload); err != nil {
+		t.Fatalf("写入 zip 条目失败: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("关闭 zip 失败: %v", err)
+	}
+	if err := os.WriteFile(zipPath, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("落盘测试 zip 失败: %v", err)
+	}
+
+	destExe := filepath.Join(dir, "out.exe")
+	if err := extractBridgeExeFromZip(zipPath, destExe); err != nil {
+		t.Fatalf("extractBridgeExeFromZip 失败: %v", err)
+	}
+	got, err := os.ReadFile(destExe)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("解压出的 exe 内容不匹配: err=%v len=%d", err, len(got))
 	}
 }

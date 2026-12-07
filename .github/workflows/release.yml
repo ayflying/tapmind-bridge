@@ -6,38 +6,72 @@ on:
       - 'v*'
       - 'bridge-v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: '可选：手动指定发布版本号（留空读取 VERSION）'
+        required: false
+        default: ''
 
 permissions:
   contents: write
 
 jobs:
   release:
+    name: 编译并打包压缩 TapMind Bridge (Windows amd64)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 配置 Go 1.24
+        uses: actions/setup-go@v5
         with:
           go-version: '1.24'
           cache-dependency-path: go.sum
-      - name: Test & Build Windows GUI Binary
+
+      - name: 解析版本号、运行单测、编译并打包 ZIP
+        id: build
         shell: bash
+        env:
+          INPUT_VER: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          ver="${GITHUB_REF_NAME#bridge-v}"
-          ver="${ver#v}"
-          if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+          if [[ -n "${INPUT_VER}" ]]; then
+            ver="${INPUT_VER#bridge-v}"
+            ver="${ver#v}"
+          elif [[ "${GITHUB_REF_NAME}" == bridge-v* || "${GITHUB_REF_NAME}" == v* ]]; then
+            ver="${GITHUB_REF_NAME#bridge-v}"
+            ver="${ver#v}"
+          else
             ver="$(tr -d '\r\n ' < VERSION)"
           fi
+          tag="v${ver}"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
           go test -v ./...
           mkdir -p dist
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
             -trimpath \
             -ldflags="-s -w -H=windowsgui -X main.version=${ver}" \
             -o "dist/tapmind-bridge-windows-amd64.exe" .
-          (cd dist && sha256sum tapmind-bridge-windows-amd64.exe > checksums.txt)
-      - name: Publish GitHub Release
+
+          (
+            cd dist
+            zip -9 -q "tapmind-bridge-windows-amd64.zip" "tapmind-bridge-windows-amd64.exe"
+            sha256sum "tapmind-bridge-windows-amd64.zip" > checksums.txt
+            rm -f "tapmind-bridge-windows-amd64.exe"
+          )
+
+          ls -lh dist/
+          cat dist/checksums.txt
+
+      - name: 发布压缩包到 GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.build.outputs.tag }}
+          name: TapMind Bridge v${{ steps.build.outputs.version }}
+          generate_release_notes: true
           files: |
-            dist/tapmind-bridge-windows-amd64.exe
+            dist/tapmind-bridge-windows-amd64.zip
             dist/checksums.txt

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -55,6 +56,7 @@ func CleanupOldUpdateFiles() {
 	}
 	_ = os.Remove(exe + ".old")
 	_ = os.Remove(exe + ".download.tmp")
+	_ = os.Remove(exe + ".zip.tmp")
 	cleanupTempFilesInDir(filepath.Dir(exe))
 }
 
@@ -225,14 +227,20 @@ func pickLatestBridgeRelease(items []giteaReleaseDTO, authHeader string) *Releas
 			assetName string
 			assetSize int64
 			assetURL  string
+			pickedZip bool
 		)
 		for _, a := range item.Assets {
 			lower := strings.ToLower(a.Name)
-			if strings.HasSuffix(lower, ".exe") && strings.Contains(lower, "bridge") {
+			switch {
+			case strings.HasSuffix(lower, ".zip") && strings.Contains(lower, "bridge"):
 				assetName = a.Name
 				assetSize = a.Size
 				assetURL = a.BrowserDownloadURL
-				break
+				pickedZip = true
+			case !pickedZip && strings.HasSuffix(lower, ".exe") && strings.Contains(lower, "bridge"):
+				assetName = a.Name
+				assetSize = a.Size
+				assetURL = a.BrowserDownloadURL
 			}
 		}
 		if assetURL == "" {
@@ -398,10 +406,13 @@ func DownloadAndApplyUpdate(ctx context.Context, rel *ReleaseInfo, logf func(str
 	exePath, _ = filepath.EvalSymlinks(exePath)
 
 	tmpPath := exePath + ".download.tmp"
+	zipTmpPath := exePath + ".zip.tmp"
 	oldPath := exePath + ".old"
 	_ = os.Remove(tmpPath)
+	_ = os.Remove(zipTmpPath)
 	keepTmp := false
 	defer func() {
+		_ = os.Remove(zipTmpPath)
 		if !keepTmp {
 			_ = os.Remove(tmpPath)
 		}
@@ -415,6 +426,7 @@ func DownloadAndApplyUpdate(ctx context.Context, rel *ReleaseInfo, logf func(str
 	if err != nil {
 		return err
 	}
+	req.Header.Set("User-Agent", "TapMind-Bridge")
 	if rel.AuthHeader != "" {
 		req.Header.Set("Authorization", rel.AuthHeader)
 	}
@@ -428,7 +440,13 @@ func DownloadAndApplyUpdate(ctx context.Context, rel *ReleaseInfo, logf func(str
 		return fmt.Errorf("下载更新包返回 HTTP %d", resp.StatusCode)
 	}
 
-	outFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	isZipAsset := strings.HasSuffix(strings.ToLower(rel.AssetName), ".zip")
+	dlTarget := tmpPath
+	if isZipAsset {
+		dlTarget = zipTmpPath
+	}
+
+	outFile, err := os.OpenFile(dlTarget, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
 		return fmt.Errorf("创建临时更新文件失败: %w", err)
 	}
@@ -436,37 +454,40 @@ func DownloadAndApplyUpdate(ctx context.Context, rel *ReleaseInfo, logf func(str
 	written, copyErr := io.Copy(io.MultiWriter(outFile, hasher), resp.Body)
 	closeErr := outFile.Close()
 	if copyErr != nil {
-		_ = os.Remove(tmpPath)
 		return fmt.Errorf("写入更新包失败: %w", copyErr)
 	}
 	if closeErr != nil {
-		_ = os.Remove(tmpPath)
 		return closeErr
 	}
 	if written < 1024*100 {
-		_ = os.Remove(tmpPath)
 		return fmt.Errorf("下载文件体积异常偏小（%d 字节），已取消替换", written)
 	}
 
 	gotHash := hex.EncodeToString(hasher.Sum(nil))
 	if rel.SHA256 != "" && !strings.EqualFold(gotHash, rel.SHA256) {
-		_ = os.Remove(tmpPath)
 		return fmt.Errorf("安装包 SHA256 校验失败（期望 %s，实际 %s）", rel.SHA256, gotHash)
 	}
-	if logf != nil {
+
+	if isZipAsset {
+		if logf != nil {
+			logf("压缩包下载完成（%.2f MB），校验通过，正在解压...", float64(written)/(1024*1024))
+		}
+		if err := extractBridgeExeFromZip(zipTmpPath, tmpPath); err != nil {
+			return fmt.Errorf("解压更新包失败: %w", err)
+		}
+		_ = os.Remove(zipTmpPath)
+	} else if logf != nil {
 		logf("下载完成（%.2f MB），校验通过，正在替换并重启...", float64(written)/(1024*1024))
 	}
 
 	// Windows 允许重命名正在运行的 .exe，借此安全完成原地无感替换
 	_ = os.Remove(oldPath)
 	if err := os.Rename(exePath, oldPath); err != nil {
-		_ = os.Remove(tmpPath)
 		return fmt.Errorf("备份当前程序失败: %w", err)
 	}
 	if err := os.Rename(tmpPath, exePath); err != nil {
 		// 发生异常立即回滚
 		_ = os.Rename(oldPath, exePath)
-		_ = os.Remove(tmpPath)
 		return fmt.Errorf("写入新版本程序失败: %w", err)
 	}
 	keepTmp = true
@@ -475,6 +496,59 @@ func DownloadAndApplyUpdate(ctx context.Context, rel *ReleaseInfo, logf func(str
 	cmd := exec.Command(exePath, os.Args[1:]...)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("新版本已就绪但自动重启失败，请手动重新打开程序: %w", err)
+	}
+	return nil
+}
+
+// extractBridgeExeFromZip 从发布压缩包中提取主程序 .exe 到目标路径（限制解压上限防止异常压缩炸弹）。
+func extractBridgeExeFromZip(zipPath, destExePath string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	var target *zip.File
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		lower := strings.ToLower(filepath.Base(f.Name))
+		if strings.HasSuffix(lower, ".exe") {
+			target = f
+			if strings.Contains(lower, "bridge") {
+				break
+			}
+		}
+	}
+	if target == nil {
+		return fmt.Errorf("压缩包中未找到可执行的 .exe 程序")
+	}
+
+	rc, err := target.Open()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+
+	out, err := os.OpenFile(destExePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	const maxExeBytes = 128 * 1024 * 1024
+	n, copyErr := io.Copy(out, io.LimitReader(rc, maxExeBytes+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(destExePath)
+		return copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(destExePath)
+		return closeErr
+	}
+	if n > maxExeBytes || n < 1024*100 {
+		_ = os.Remove(destExePath)
+		return fmt.Errorf("解压出的程序体积异常（%d 字节）", n)
 	}
 	return nil
 }
