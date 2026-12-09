@@ -41,6 +41,12 @@ func main() {
 		return
 	}
 
+	// 单实例保护：防止用户重复双击打开多个桥接客户端，在服务端互相踢下线引发循环断连
+	if !acquireSingleInstanceLock() {
+		return
+	}
+	defer releaseSingleInstanceLock()
+
 	// 启动时自动清理上次自更新遗留的 .old 文件
 	CleanupOldUpdateFiles()
 

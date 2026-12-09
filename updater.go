@@ -492,9 +492,11 @@ func DownloadAndApplyUpdate(ctx context.Context, rel *ReleaseInfo, logf func(str
 	}
 	keepTmp = true
 
-	// 启动新版本进程（保留原启动参数）
+	// 启动新版本进程前先释放单实例互斥锁，避免新进程误判为重复启动；若拉起失败则恢复锁
+	releaseSingleInstanceLock()
 	cmd := exec.Command(exePath, os.Args[1:]...)
 	if err := cmd.Start(); err != nil {
+		_ = acquireSingleInstanceLock()
 		return fmt.Errorf("新版本已就绪但自动重启失败，请手动重新打开程序: %w", err)
 	}
 	return nil

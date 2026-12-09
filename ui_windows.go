@@ -701,8 +701,7 @@ func (a *BridgeApp) showFromTray() {
 	if a.hwnd == 0 {
 		return
 	}
-	_, _, _ = procShowWindow.Call(a.hwnd, swRestore)
-	_, _, _ = procSetForegroundWindow.Call(a.hwnd)
+	showAndFocusWindow(a.hwnd)
 }
 
 func (a *BridgeApp) exitApp() {
@@ -778,10 +777,17 @@ func (a *BridgeApp) cleanupFonts() {
 
 func bridgeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	app := globalApp
-	if app != nil && app.tray != nil {
-		if tbMsg := app.tray.TaskbarCreatedMsg(); tbMsg != 0 && msg == tbMsg {
-			app.tray.Add()
+	if app != nil {
+		if actMsg := activateExistingWindowMsg(); actMsg != 0 && msg == actMsg {
+			app.showFromTray()
+			app.logf("检测到重复启动请求，已自动显示当前主窗口")
 			return 0
+		}
+		if app.tray != nil {
+			if tbMsg := app.tray.TaskbarCreatedMsg(); tbMsg != 0 && msg == tbMsg {
+				app.tray.Add()
+				return 0
+			}
 		}
 	}
 	switch msg {
