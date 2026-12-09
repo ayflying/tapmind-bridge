@@ -367,3 +367,54 @@ func TestPickZipAssetAndExtractExe(t *testing.T) {
 		t.Fatalf("解压出的 exe 内容不匹配: err=%v len=%d", err, len(got))
 	}
 }
+
+func TestParseMDNSServicesOutputAndWifiKeepaliveScanner(t *testing.T) {
+	raw := `List of discovered mdns services
+adb-R96T7004P2W-KrZVJY	_adb-tls-connect._tcp	192.168.50.159:37961
+adb-DROP999-abc	_adb-tls-connect._tcp	192.168.50.188:41200
+adb-PAIR-xyz	_adb-tls-pairing._tcp	192.168.50.199:37111
+`
+	svcs := ParseMDNSServicesOutput(raw)
+	if len(svcs) != 3 {
+		t.Fatalf("期望解析出 3 条 mDNS 服务，实际 %d: %+v", len(svcs), svcs)
+	}
+	if svcs[0].Kind != "connect" || svcs[0].Instance != "adb-R96T7004P2W-KrZVJY" || svcs[0].Address != "192.168.50.159:37961" {
+		t.Fatalf("第 1 条 mDNS 解析异常: %+v", svcs[0])
+	}
+	if svcs[2].Kind != "pairing" {
+		t.Fatalf("第 3 条应为 pairing: %+v", svcs[2])
+	}
+
+	scanner := NewWifiKeepaliveScanner()
+	now := time.Now()
+	// 场景 1：R96T 已在线、DROP999 尚未连上、192.168.50.231:5555 offline、192.168.50.240:5555 unauthorized
+	devs := []ADBDevice{
+		{Serial: "adb-R96T7004P2W-KrZVJY._adb-tls-connect._tcp", State: "device", Transport: "WiFi"},
+		{Serial: "192.168.50.231:5555", State: "offline", Transport: "WiFi"},
+		{Serial: "192.168.50.240:5555", State: "unauthorized", Transport: "WiFi"},
+	}
+	plan := scanner.PlanReconnects(now, devs, svcs)
+	if len(plan) != 2 {
+		t.Fatalf("期望规划 2 个待重连目标（跳过已在线与未授权），实际 %d: %+v", len(plan), plan)
+	}
+	if plan[0].Address != "192.168.50.188:41200" || plan[0].Reason != "mdns" {
+		t.Fatalf("第 1 个目标应为 mDNS 发现的 DROP999，实际: %+v", plan[0])
+	}
+	if plan[1].Address != "192.168.50.231:5555" || plan[1].Reason != "offline" {
+		t.Fatalf("第 2 个目标应为 offline 的固定端口设备，实际: %+v", plan[1])
+	}
+
+	// 场景 2：记录 DROP999 连接失败（如同事未配对设备），冷却期内不应再次尝试
+	scanner.RecordAttempt(plan[0].Key, false, now)
+	scanner.RecordAttempt(plan[1].Key, true, now)
+	plan2 := scanner.PlanReconnects(now.Add(10*time.Second), devs, svcs)
+	if len(plan2) != 0 {
+		t.Fatalf("冷却期内不应重复尝试，实际: %+v", plan2)
+	}
+
+	// 场景 3：30 秒后成功冷却已过（25s），offline 固定端口可重试；失败冷却（5m）未过，DROP999 仍被跳过
+	plan3 := scanner.PlanReconnects(now.Add(30*time.Second), devs, svcs)
+	if len(plan3) != 1 || plan3[0].Address != "192.168.50.231:5555" {
+		t.Fatalf("期望仅重试固定端口设备，实际: %+v", plan3)
+	}
+}

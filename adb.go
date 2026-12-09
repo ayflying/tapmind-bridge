@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -163,4 +165,255 @@ func DevicesSignature(list []ADBDevice) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+// MDNSService 描述本机 ADB mDNS 引擎在局域网扫描到的无线调试服务。
+type MDNSService struct {
+	Instance    string
+	ServiceType string
+	Address     string
+	Kind        string // connect / pairing
+}
+
+// ExtractMDNSInstance 从 Android 11+ mDNS 设备序列号中提取稳定实例名（如 adb-R96T7004P2W-KrZVJY）。
+func ExtractMDNSInstance(serial string) string {
+	s := strings.TrimSpace(serial)
+	if idx := strings.Index(s, "._adb-tls-"); idx > 0 {
+		return s[:idx]
+	}
+	return ""
+}
+
+// isHostPortAddr 判断给定序列号是否为 host:port 形式的 WiFi ADB 地址。
+func isHostPortAddr(serial string) bool {
+	s := strings.TrimSpace(serial)
+	if s == "" || strings.Contains(s, "._adb-tls-") {
+		return false
+	}
+	h, p, err := net.SplitHostPort(s)
+	return err == nil && strings.TrimSpace(h) != "" && strings.TrimSpace(p) != ""
+}
+
+// ParseMDNSServicesOutput 解析 `adb mdns services` 输出，提取无线调试连接与配对广播。
+func ParseMDNSServicesOutput(out string) []MDNSService {
+	lines := strings.Split(out, "\n")
+	list := make([]MDNSService, 0)
+	seen := make(map[string]struct{})
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "List of") || strings.HasPrefix(line, "*") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		instance := fields[0]
+		svcType := fields[1]
+		addr := fields[len(fields)-1]
+		if !isHostPortAddr(addr) {
+			continue
+		}
+		kind := ""
+		switch {
+		case strings.Contains(svcType, "_adb-tls-connect"):
+			kind = "connect"
+		case strings.Contains(svcType, "_adb-tls-pairing"):
+			kind = "pairing"
+		default:
+			continue
+		}
+		key := kind + "|" + instance + "|" + addr
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		list = append(list, MDNSService{
+			Instance:    instance,
+			ServiceType: svcType,
+			Address:     addr,
+			Kind:        kind,
+		})
+	}
+	return list
+}
+
+// QueryMDNSServices 调用本机 `adb mdns services` 扫描局域网内的无线调试设备。
+func QueryMDNSServices(ctx context.Context, adbBin string) ([]MDNSService, error) {
+	runCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, adbBin, "mdns", "services")
+	hideConsoleWindow(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return nil, fmt.Errorf("%v (%s)", err, msg)
+		}
+		return nil, err
+	}
+	return ParseMDNSServicesOutput(string(out)), nil
+}
+
+// ConnectADBDevice 调用本机 `adb connect <addr>` 连接或恢复指定局域网 WiFi 手机。
+func ConnectADBDevice(ctx context.Context, adbBin, addr string) (string, error) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return "", fmt.Errorf("空设备地址")
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, adbBin, "connect", addr)
+	hideConsoleWindow(cmd)
+	out, err := cmd.CombinedOutput()
+	msg := strings.TrimSpace(string(out))
+	lower := strings.ToLower(msg)
+	if err != nil || strings.Contains(lower, "failed to connect") || strings.Contains(lower, "cannot connect") || strings.Contains(lower, "unable to connect") || strings.Contains(lower, "refused") {
+		if msg != "" {
+			return msg, fmt.Errorf("%s", msg)
+		}
+		if err != nil {
+			return "", err
+		}
+		return "", fmt.Errorf("连接 %s 失败", addr)
+	}
+	return msg, nil
+}
+
+// WifiReconnectTarget 表示本机桥接端计划自动连接或恢复的一台 WiFi 手机目标。
+type WifiReconnectTarget struct {
+	Key      string // 冷却去重键（mDNS 实例名或 ip:port）
+	Address  string // 实际 `adb connect` 目标 ip:port
+	Instance string // 可选 mDNS 实例名
+	Reason   string // mdns / offline
+}
+
+// WifiKeepaliveScanner 协助局域网 WiFi 设备保活：
+// - 记住本机曾稳定在线的 WiFi 地址，掉线或变为 offline 时自动重连；
+// - 结合 `adb mdns services` 扫描到的 `_adb-tls-connect` 广播自动发现/跟进随机端口变化；
+// - 已在线或未授权设备不重复连接；对未配对/不可达目标自动退避冷却避免刷屏或打扰他人设备。
+type WifiKeepaliveScanner struct {
+	mu            sync.Mutex
+	knownHostPort map[string]struct{}
+	cooldownUntil map[string]time.Time
+	okCooldown    time.Duration
+	failCooldown  time.Duration
+}
+
+// NewWifiKeepaliveScanner 创建桥接端 WiFi 扫描与保活规划器。
+func NewWifiKeepaliveScanner() *WifiKeepaliveScanner {
+	return &WifiKeepaliveScanner{
+		knownHostPort: make(map[string]struct{}),
+		cooldownUntil: make(map[string]time.Time),
+		okCooldown:    25 * time.Second,
+		failCooldown:  5 * time.Minute,
+	}
+}
+
+// PlanReconnects 根据当前本机设备列表与 mDNS 扫描结果，规划本次需要尝试重连/发现的 WiFi 目标。
+func (s *WifiKeepaliveScanner) PlanReconnects(now time.Time, devices []ADBDevice, mdnsServices []MDNSService) []WifiReconnectTarget {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	onlineSerials := make(map[string]bool)
+	onlineInstances := make(map[string]bool)
+	unauthorizedSet := make(map[string]bool)
+	offlineHostPorts := make([]string, 0)
+
+	for _, d := range devices {
+		if d.Transport != "WiFi" {
+			continue
+		}
+		inst := ExtractMDNSInstance(d.Serial)
+		switch d.State {
+		case "device":
+			onlineSerials[d.Serial] = true
+			if inst != "" {
+				onlineInstances[inst] = true
+			}
+			if isHostPortAddr(d.Serial) {
+				s.knownHostPort[d.Serial] = struct{}{}
+			}
+		case "unauthorized", "authorizing":
+			unauthorizedSet[d.Serial] = true
+			if inst != "" {
+				unauthorizedSet[inst] = true
+			}
+		case "offline":
+			if isHostPortAddr(d.Serial) {
+				offlineHostPorts = append(offlineHostPorts, d.Serial)
+				s.knownHostPort[d.Serial] = struct{}{}
+			}
+		}
+	}
+
+	targets := make([]WifiReconnectTarget, 0)
+	plannedAddr := make(map[string]bool)
+	canAttempt := func(key string) bool {
+		if until, ok := s.cooldownUntil[key]; ok && now.Before(until) {
+			return false
+		}
+		return true
+	}
+
+	// 1. 优先通过 mDNS 扫描结果发现或恢复掉线的无线调试设备（自动跟踪端口变更）
+	for _, svc := range mdnsServices {
+		if svc.Kind != "connect" || svc.Address == "" {
+			continue
+		}
+		if onlineSerials[svc.Address] || (svc.Instance != "" && onlineInstances[svc.Instance]) {
+			continue
+		}
+		if unauthorizedSet[svc.Address] || (svc.Instance != "" && unauthorizedSet[svc.Instance]) {
+			continue
+		}
+		key := svc.Instance
+		if key == "" {
+			key = svc.Address
+		}
+		if plannedAddr[svc.Address] || !canAttempt(key) {
+			continue
+		}
+		plannedAddr[svc.Address] = true
+		targets = append(targets, WifiReconnectTarget{
+			Key:      key,
+			Address:  svc.Address,
+			Instance: svc.Instance,
+			Reason:   "mdns",
+		})
+	}
+
+	// 2. 兜底恢复当前 offline 或曾在线但掉线的固定 IP:端口 WiFi 设备
+	candidates := make([]string, 0, len(offlineHostPorts)+len(s.knownHostPort))
+	candidates = append(candidates, offlineHostPorts...)
+	for addr := range s.knownHostPort {
+		candidates = append(candidates, addr)
+	}
+	for _, addr := range candidates {
+		if onlineSerials[addr] || unauthorizedSet[addr] || plannedAddr[addr] {
+			continue
+		}
+		if !canAttempt(addr) {
+			continue
+		}
+		plannedAddr[addr] = true
+		targets = append(targets, WifiReconnectTarget{
+			Key:     addr,
+			Address: addr,
+			Reason:  "offline",
+		})
+	}
+
+	return targets
+}
+
+// RecordAttempt 记录一次自动重连结果，设置相应冷却窗口。
+func (s *WifiKeepaliveScanner) RecordAttempt(key string, ok bool, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ok {
+		s.cooldownUntil[key] = now.Add(s.okCooldown)
+	} else {
+		s.cooldownUntil[key] = now.Add(s.failCooldown)
+	}
 }

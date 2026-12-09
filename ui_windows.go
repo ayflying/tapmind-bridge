@@ -207,7 +207,7 @@ func (a *BridgeApp) createControls(hInst uintptr) {
 	a.hUpdateBtn = createChild(0, "BUTTON", "检查更新", bsPushButton|wsTabStop, ctrlUpdateBtn)
 	a.hStatusLabel = createChild(0, "STATIC", "连接状态：未连接（输入 TapMind 服务地址后点击连接将自动通过浏览器完成账号授权）", ssLeft|ssCenterImage|ssEndEllipsis, ctrlStatusLabel)
 
-	a.hDevTitle = createChild(0, "STATIC", "已插入的 USB 手机（0 台）", ssLeft|ssCenterImage, ctrlDevTitle)
+	a.hDevTitle = createChild(0, "STATIC", "已连接的本机手机（0 台）", ssLeft|ssCenterImage, ctrlDevTitle)
 	a.hDevList = createChild(wsExClientEdge, "SysListView32", "", lvsReport|lvsSingleSel|lvsShowSelAlways|wsTabStop, ctrlDevList)
 	_, _, _ = procSendMessageW.Call(a.hDevList, lvmSetExtendedStyle, 0, lvsExFullRowSelect|lvsExGridLines|lvsExDoubleBuffer)
 	lvInsertColumn(a.hDevList, 0, 190, "序列号")
@@ -379,8 +379,11 @@ func (a *BridgeApp) updateDeviceList(devs []ADBDevice) {
 	a.postUI(func() {
 		lvClear(a.hDevList)
 		usbCount := 0
+		wifiCount := 0
 		for i, d := range cp {
-			if d.Transport == "USB" {
+			if d.Transport == "WiFi" {
+				wifiCount++
+			} else {
 				usbCount++
 			}
 			model := d.Model
@@ -396,10 +399,10 @@ func (a *BridgeApp) updateDeviceList(devs []ADBDevice) {
 			}
 			lvAddRow(a.hDevList, int32(i), d.Serial, model, d.StateLabel(), d.Transport, devCode)
 		}
-		if len(cp) == usbCount {
-			setWindowText(a.hDevTitle, fmt.Sprintf("已插入的 USB 手机（%d 台）", usbCount))
+		if len(cp) == 0 {
+			setWindowText(a.hDevTitle, "已连接的本机手机（0 台）")
 		} else {
-			setWindowText(a.hDevTitle, fmt.Sprintf("已插入的 USB 手机（USB %d 台 / 总计 %d 台）", usbCount, len(cp)))
+			setWindowText(a.hDevTitle, fmt.Sprintf("已连接的本机手机（USB %d 台 / WiFi %d 台）", usbCount, wifiCount))
 		}
 	})
 }
@@ -467,6 +470,34 @@ func (a *BridgeApp) watchLocalADB() {
 
 	var lastSig string
 	lastErrReported := false
+	wifiScanner := NewWifiKeepaliveScanner()
+	var lastWifiScan time.Time
+
+	healWifi := func(devs []ADBDevice) bool {
+		mdnsSvcs, _ := QueryMDNSServices(a.rootCtx, adbBin)
+		now := time.Now()
+		targets := wifiScanner.PlanReconnects(now, devs, mdnsSvcs)
+		if len(targets) == 0 {
+			return false
+		}
+		reconnected := false
+		for _, tgt := range targets {
+			if a.rootCtx.Err() != nil {
+				break
+			}
+			_, err := ConnectADBDevice(a.rootCtx, adbBin, tgt.Address)
+			wifiScanner.RecordAttempt(tgt.Key, err == nil, time.Now())
+			if err == nil {
+				reconnected = true
+				if tgt.Instance != "" {
+					a.logf("[WiFi 保活] 已自动连接局域网设备: %s (%s)", tgt.Instance, tgt.Address)
+				} else {
+					a.logf("[WiFi 保活] 已自动重连设备: %s", tgt.Address)
+				}
+			}
+		}
+		return reconnected
+	}
 
 	scanOnce := func() {
 		devs, err := QueryADBDevices(a.rootCtx, adbBin)
@@ -478,12 +509,29 @@ func (a *BridgeApp) watchLocalADB() {
 			return
 		}
 		lastErrReported = false
+
+		hasOfflineWifi := false
+		for _, d := range devs {
+			if d.Transport == "WiFi" && d.State == "offline" {
+				hasOfflineWifi = true
+				break
+			}
+		}
+		if hasOfflineWifi || time.Since(lastWifiScan) >= 15*time.Second {
+			lastWifiScan = time.Now()
+			if healWifi(devs) {
+				if refreshed, rerr := QueryADBDevices(a.rootCtx, adbBin); rerr == nil {
+					devs = refreshed
+				}
+			}
+		}
+
 		sig := DevicesSignature(devs)
 		if sig != lastSig {
 			lastSig = sig
 			a.updateDeviceList(devs)
 			if len(devs) == 0 {
-				a.logf("当前未检测到已插入的 USB 手机")
+				a.logf("当前未检测到已连接的 USB / WiFi 手机")
 			} else {
 				summary := make([]string, 0, len(devs))
 				for _, d := range devs {
